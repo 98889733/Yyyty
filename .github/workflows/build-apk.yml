@@ -1,0 +1,84 @@
+name: Build APK
+
+on:
+  push:
+    paths:
+      - '*.zip'
+      - '**/*.zip'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Ключ подписи (один раз)
+        run: |
+          if [ ! -f keystore/orbit.jks ]; then
+            mkdir -p keystore
+            keytool -genkeypair -keystore keystore/orbit.jks -storepass orbitbuild -keypass orbitbuild -alias orbit -keyalg RSA -keysize 2048 -validity 36500 -dname "CN=Orbit, O=Orbit, C=RU"
+            git config user.name builder
+            git config user.email builder@users.noreply.github.com
+            git add keystore/orbit.jks
+            git commit -m "Add signing key"
+            git push
+          fi
+
+      - name: Распаковать zip и собрать APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          git config core.quotepath false
+          ZIPS=$(git diff --name-only --diff-filter=AM HEAD~1 HEAD -- '*.zip' 2>/dev/null || true)
+          [ -n "$ZIPS" ] || ZIPS=$(git ls-files '*.zip')
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
+          mkdir -p dist
+          echo "$ZIPS" | while IFS= read -r Z; do
+            [ -n "$Z" ] || continue
+            N=$(basename "$Z" .zip)
+            H=$(printf '%s' "$N" | sha1sum | cut -c1-8)
+            W="$RUNNER_TEMP/$H"
+            rm -rf "$W"; mkdir -p "$W/raw"
+            unzip -q "$Z" -d "$W/raw"
+            G=$(find "$W/raw" -name 'settings.gradle*' | head -n 1)
+            if [ -n "$G" ]; then
+              cd "$(dirname "$G")"
+              if [ -f gradlew ]; then chmod +x gradlew; ./gradlew assembleDebug --no-daemon; else gradle assembleDebug --no-daemon; fi
+            else
+              I=$(find "$W/raw" -name index.html -not -path '*/node_modules/*' | awk '{print length, $0}' | sort -n | head -n 1 | cut -d' ' -f2-)
+              [ -n "$I" ] || { echo "В $Z нет index.html"; exit 1; }
+              mkdir -p "$W/app/www"
+              cp -r "$(dirname "$I")"/. "$W/app/www/"
+              cd "$W/app"
+              printf '{"appId":"com.orbit.a%s","appName":"%s","webDir":"www","server":{"androidScheme":"https"}}' "$H" "$N" > capacitor.config.json
+              printf '{"name":"app","version":"1.0.0","private":true,"dependencies":{"@capacitor/core":"6.2.0","@capacitor/android":"6.2.0"},"devDependencies":{"@capacitor/cli":"6.2.0"}}' > package.json
+              npm install --no-audit --no-fund
+              npx cap add android
+              sed -i 's/<activity/<activity android:screenOrientation="fullSensor"/' android/app/src/main/AndroidManifest.xml
+              sed -i 's|<style name="AppTheme.NoActionBar"[^>]*>|&<item name="android:windowFullscreen">true</item>|' android/app/src/main/res/values/styles.xml
+              cd android
+              chmod +x gradlew
+              ./gradlew assembleDebug --no-daemon
+            fi
+            APK=$(find "$W" -path '*build/outputs/apk/debug/*.apk' | head -n 1)
+            [ -n "$APK" ] || { echo "APK не найден"; exit 1; }
+            "$BT/apksigner" sign --ks "$GITHUB_WORKSPACE/keystore/orbit.jks" --ks-key-alias orbit --ks-pass pass:orbitbuild --key-pass pass:orbitbuild --out "$GITHUB_WORKSPACE/dist/$H.apk" "$APK"
+            cd "$GITHUB_WORKSPACE"
+            gh release create "apk-$H-$GITHUB_RUN_NUMBER" "dist/$H.apk" --title "$N" --notes "APK: $N"
+          done
